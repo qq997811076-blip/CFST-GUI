@@ -102,7 +102,7 @@ func TestNormalizeProbeConfigClampsStage3Concurrency(t *testing.T) {
 func TestNormalizeProbeConfigConstraintsAndWarnings(t *testing.T) {
 	cfg := DefaultProbeConfig()
 	cfg.Routines = 5000
-	cfg.HeadRoutines = task.MaxTraceRoutines + 1
+	cfg.HeadRoutines = task.DefaultTraceRoutines + 1
 	cfg.PingTimes = 1
 	cfg.Stage3Limit = 0
 	cfg.Stage1TimeoutMS = 0
@@ -138,8 +138,8 @@ func TestNormalizeProbeConfigConstraintsAndWarnings(t *testing.T) {
 	if normalized.Routines != 300 {
 		t.Fatalf("Routines = %d, want custom max 300", normalized.Routines)
 	}
-	if normalized.HeadRoutines != task.MaxTraceRoutines {
-		t.Fatalf("HeadRoutines = %d, want %d", normalized.HeadRoutines, task.MaxTraceRoutines)
+	if normalized.HeadRoutines != cfg.HeadRoutines {
+		t.Fatalf("HeadRoutines = %d, want configured value %d without an upper cap", normalized.HeadRoutines, cfg.HeadRoutines)
 	}
 	if normalized.PingTimes != task.MinPingTimes {
 		t.Fatalf("PingTimes = %d, want %d", normalized.PingTimes, task.MinPingTimes)
@@ -185,7 +185,6 @@ func TestNormalizeProbeConfigConstraintsAndWarnings(t *testing.T) {
 	}
 	for _, want := range []string{
 		"TCP并发线程最大支持 300",
-		"追踪并发线程最大支持",
 		"TCP 发包次数必须至少为 2",
 		"下载速度采样间隔必须大于 0",
 		"GET 分片并发最大支持",
