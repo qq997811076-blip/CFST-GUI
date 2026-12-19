@@ -92,7 +92,7 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 
 	endpoints := e.traceEndpointsForIP(ip)
 	if len(endpoints) == 0 {
-		return collectRemainingTCP(traceProbeResult{reason: traceFailureRequest})
+		return traceProbeResult{reason: traceFailureRequest}
 	}
 	sampleTarget := e.config.PingTimes
 	if sampleTarget <= 0 {
@@ -138,13 +138,14 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 			}
 			continue
 		}
-		sampleEndpoint = endpoint
 		if result.colo != "" {
+			sampleEndpoint = endpoint
 			return collectRemainingTCP(e.traceResultForColo(ip, result.delay, result.colo, result.statusCode, result.url))
 		}
 		if !hasFirstOK {
 			firstOK = result
 			hasFirstOK = true
+			sampleEndpoint = endpoint
 		}
 	}
 
@@ -194,7 +195,7 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 			rejectPayload: last.rejectPayload,
 		})
 	}
-	return traceProbeResult{reason: traceFailureRequest}
+	return collectRemainingTCP(traceProbeResult{reason: traceFailureRequest})
 }
 
 func (e *Engine) requestTraceEndpointWithTimeout(parentCtx context.Context, client *http.Client, profile httpcfg.Profile, ip *net.IPAddr, endpoint traceEndpoint) traceEndpointResult {
