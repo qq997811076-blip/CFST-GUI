@@ -67,6 +67,7 @@ type traceProbeResult struct {
 	tcpSent       int
 	tcpReceived   int
 	tcpDelay      time.Duration
+	tcpMeasured   bool
 }
 
 // edgeIgnored 表示这颗 IP 在追踪阶段被 1034 拦下，且已按配置屏蔽（跳过、不重试、不计冷却）。
@@ -314,17 +315,19 @@ func (e *Engine) emitTraceDiagnostic(diagnostic TraceDiagnostic) {
 
 func (e *Engine) runTraceProbeWithRetry(ip *net.IPAddr) (result traceProbeResult) {
 	var tcpSent, tcpReceived int
+	var tcpMeasured bool
 	var tcpDelayTotal time.Duration
 	defer func() {
 		result.tcpSent, result.tcpReceived = tcpSent, tcpReceived
+		result.tcpMeasured = tcpMeasured
 		if tcpReceived > 0 {
 			result.tcpDelay = tcpDelayTotal / time.Duration(tcpReceived)
 		}
-		if tcpSent > 0 && result.reason != traceFailureInterrupted && !result.edgeIgnored() {
+		if tcpMeasured && result.reason != traceFailureInterrupted && !result.edgeIgnored() {
 			ping := utils.PingDelaySet{utils.CloudflareIPData{PingData: &utils.PingData{
 				IP: ip, Sended: tcpSent, Received: tcpReceived, Delay: result.tcpDelay,
 			}}}
-			if len(e.FilterPingResults(ping)) == 0 {
+			if tcpSent == 0 || tcpReceived == 0 || len(e.FilterPingResults(ping)) == 0 {
 				result.ok = false
 				result.reason = traceFailureTCPFilter
 				e.debugEvent("stage.reject", map[string]any{
@@ -349,6 +352,7 @@ func (e *Engine) runTraceProbeWithRetry(ip *net.IPAddr) (result traceProbeResult
 		} else {
 			result = e.traceProbeIP(ip)
 		}
+		tcpMeasured = tcpMeasured || result.tcpMeasured
 		tcpSent += result.tcpSent
 		tcpReceived += result.tcpReceived
 		if result.tcpReceived > 0 {

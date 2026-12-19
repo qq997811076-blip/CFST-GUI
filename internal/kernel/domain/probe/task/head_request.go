@@ -68,6 +68,7 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 		sent, received, delayTotal := tcpSent, tcpReceived, tcpDelayTotal
 		tcpStatsMu.Unlock()
 		probeResult.tcpSent, probeResult.tcpReceived = sent, received
+		probeResult.tcpMeasured = true
 		if received > 0 { probeResult.tcpDelay = delayTotal / time.Duration(received) }
 
 	}()
