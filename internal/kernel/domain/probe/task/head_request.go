@@ -9,11 +9,13 @@ import (
 	"net/netip"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/axuitomo/CFST-GUI/internal/kernel/infra/httpcfg"
 	"github.com/axuitomo/CFST-GUI/internal/kernel/infra/httpclient"
 	"github.com/axuitomo/CFST-GUI/internal/kernel/infra/i18n"
+	"github.com/axuitomo/CFST-GUI/internal/kernel/infra/utils"
 )
 
 type traceEndpointResult struct {
@@ -35,7 +37,7 @@ type traceEndpoint struct {
 	allowCFRay bool
 }
 
-func (e *Engine) traceProbeIP(ip *net.IPAddr) traceProbeResult {
+func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 	probeCtx, cancelProbe := context.WithCancel(e.context())
 	defer cancelProbe()
 
@@ -48,13 +50,47 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) traceProbeResult {
 	}
 
 	profile := e.currentRequestProfile()
+	var tcpStatsMu sync.Mutex
+	tcpSent, tcpReceived := 0, 0
+	var tcpDelayTotal time.Duration
+	baseDial := httpclient.DirectDialContext(ip, e.config.TCPPort, profile)
+	traceDial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		started := time.Now()
+		conn, dialErr := baseDial(ctx, network, address)
+		duration := time.Since(started)
+		tcpStatsMu.Lock()
+		tcpSent++
+		if dialErr == nil { tcpReceived++; tcpDelayTotal += duration }
+		tcpStatsMu.Unlock()
+		return conn, dialErr
+	}
+	defer func() {
+		tcpStatsMu.Lock()
+		sent, received, delayTotal := tcpSent, tcpReceived, tcpDelayTotal
+		tcpStatsMu.Unlock()
+		probeResult.tcpSent, probeResult.tcpReceived = sent, received
+		if received > 0 { probeResult.tcpDelay = delayTotal / time.Duration(received) }
+		ping := utils.PingDelaySet{utils.CloudflareIPData{PingData: &utils.PingData{
+			IP: ip, Sended: sent, Received: received, Delay: probeResult.tcpDelay,
+		}}}
+		if len(e.FilterPingResults(ping)) == 0 && probeResult.reason != traceFailureInterrupted && probeResult.reason != traceFailureEdgeRestricted {
+			probeResult.ok = false
+			probeResult.reason = traceFailureTCPFilter
+			e.debugEvent("stage.reject", map[string]any{
+				"ip": ip.String(),
+				"message": i18n.Text("Trace 使用的 TCP 连接未通过 TCP 延迟或丢包率条件，淘汰该 IP。", "The TCP connection used by Trace failed TCP latency or packet-loss filters; IP eliminated."),
+				"reason": string(traceFailureTCPFilter), "stage": "stage2_trace",
+				"tcp": map[string]any{"delay_ms": probeResult.tcpDelay.Seconds()*1000, "received": received, "sent": sent},
+			})
+		}
+	}()
 	client := httpclient.NewClient(httpclient.Options{
 		// 追踪是小文本请求：QUIC 握手失败（UDP 443 被封或被代理截走）会吃满
 		// HeadTimeout，TCP 回退拿到的 context 已经过期，整批 IP 按超时淘汰。
 		// 与来源抓取一致，固定走 TCP，不让 auto 的 H3 抢预算。
 		Protocol:              httpclient.ProtocolTCP,
 		Profile:               profile,
-		DialContext:           httpclient.DirectDialContext(ip, e.config.TCPPort, profile),
+		DialContext:           traceDial,
 		DialAddress:           profile.DialAddress(ip, e.config.TCPPort),
 		DisableProxy:          true,
 		Timeout:               e.config.HeadTimeout,

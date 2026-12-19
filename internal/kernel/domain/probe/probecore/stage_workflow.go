@@ -37,6 +37,8 @@ type StageWorkflowRequest struct {
 	SourcePorts    map[string]int
 	Source         SourceSummary
 	TaskContext    TaskContext
+	SkipStage1     bool
+	Stage2Candidates utils.PingDelaySet
 }
 
 type StageInfo struct {
@@ -60,7 +62,6 @@ type StageWorkflowAdapter struct {
 	Now                func() time.Time
 	RunDownload        func(utils.PingDelaySet) utils.DownloadSpeedSet
 	RunTCP             func() (utils.PingDelaySet, error)
-	RunStage2TCP       func() (utils.PingDelaySet, error)
 	RunTrace           func(utils.PingDelaySet) utils.PingDelaySet
 }
 
@@ -75,10 +76,10 @@ type StageWorkflowResult struct {
 }
 
 func RunProbeStages(req StageWorkflowRequest, adapter StageWorkflowAdapter) (StageWorkflowResult, error) {
-	if adapter.RunStage2TCP == nil && adapter.RunTCP == nil {
+	if !req.SkipStage1 && adapter.RunTCP == nil {
 		return StageWorkflowResult{}, errors.New("probe stage workflow missing TCP adapter")
 	}
-	if adapter.RunStage2TCP == nil && adapter.RunTrace == nil {
+	if adapter.RunTrace == nil {
 		return StageWorkflowResult{}, errors.New("probe stage workflow missing RunTrace adapter")
 	}
 
@@ -95,18 +96,17 @@ func RunProbeStages(req StageWorkflowRequest, adapter StageWorkflowAdapter) (Sta
 	var tcpData utils.PingDelaySet
 	var traceData utils.PingDelaySet
 	var err error
-	if adapter.RunStage2TCP != nil {
-		// Skip stage-1 TCP and stage-2 trace. Stage 2 runs the same TCP probe
-		// implementation against the original resolved IP source pool.
-		stage2 := StageInfo{Input: req.Source.ValidCount, Stage: StageTCP2, Total: req.Source.ValidCount}
-		stage2Adapter := adapter
-		stage2Adapter.RunTCP = adapter.RunStage2TCP
-		tcpData, err = runTCPStage(stage2, stage2Adapter, now)
-		if err != nil { return failedStageWorkflowResult(req, warnings, completedStages, StageTCP2), err }
-		completedStages = append(completedStages, StageTCP2)
-		traceData = tcpData
+	if req.SkipStage1 {
+		// 第一阶段跳过：原始候选直接进入原有 Trace；TCP 指标由 Trace 实际使用的 DialContext 采集。
+		traceInput := SortAndLimitPingDelaySet(req.Stage2Candidates, req.Config.Stage2Limit)
+		adapter.emitStageTruncation(StageTrace, "stage2_limit", len(req.Stage2Candidates), len(traceInput), req.Config.Stage2Limit)
+		traceTotal := len(traceInput)
+		if adapter.EstimateTraceTotal != nil { traceTotal = adapter.EstimateTraceTotal(len(traceInput)) }
+		stage2 := StageInfo{Stage: StageTrace, Input: len(traceInput), Total: traceTotal}
+		traceData, err = runTraceStage(stage2, traceInput, adapter, now)
+		if err != nil { return failedStageWorkflowResult(req, warnings, completedStages, StageTrace), err }
+		completedStages = append(completedStages, StageTrace)
 	} else {
-		// Legacy workflow for callers that do not opt into the stage-2 TCP mode.
 		stage1 := StageInfo{Input: req.Source.ValidCount, Stage: StageTCP, Total: req.Source.ValidCount}
 		tcpData, err = runTCPStage(stage1, adapter, now)
 		if err != nil { return failedStageWorkflowResult(req, warnings, completedStages, StageTCP), err }
@@ -122,13 +122,12 @@ func RunProbeStages(req StageWorkflowRequest, adapter StageWorkflowAdapter) (Sta
 			completedStages = append(completedStages, StageTrace)
 		}
 	}
-	if len(tcpData) == 0 {
-		warnings = append(warnings, i18n.Text("TCP 测试未获得可用候选，后续测速未执行。", "TCP test yielded no usable candidates; subsequent stages were skipped."))
-		currentStage := StageTCP
-		if adapter.RunStage2TCP != nil { currentStage = StageTCP2 }
+	if len(traceData) == 0 {
+		warnings = append(warnings, i18n.Text("第二阶段没有获得同时通过 TCP 与 Trace 条件的候选，后续测速未执行。", "Stage 2 produced no candidates passing both TCP and Trace checks; subsequent speed testing was skipped."))
+		currentStage := StageTrace
+		if !req.SkipStage1 { currentStage = StageTCP }
 		return emptyStageWorkflowResult(req, warnings, completedStages, currentStage), nil
 	}
-
 	resultData := []utils.CloudflareIPData(traceData)
 	summaryTotal := req.Source.CandidateCount
 	var stage3Result *StageInfo

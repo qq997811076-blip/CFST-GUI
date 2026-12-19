@@ -100,6 +100,14 @@ func (s *Service) runProbeGroup(ctx context.Context, request probeGroupRequest) 
 		"stage": "stage0_pool", "task_id": request.TaskID,
 	})
 	completedStages := []string{"stage0_pool"}
+	stage2Candidates := make(utils.PingDelaySet, 0, len(source.Valid))
+	for _, ipText := range source.Valid {
+		parsedIP := net.ParseIP(strings.TrimSpace(ipText))
+		if parsedIP == nil { continue }
+		stage2Candidates = append(stage2Candidates, utils.CloudflareIPData{
+			PingData: &utils.PingData{IP: &net.IPAddr{IP: parsedIP}},
+		})
+	}
 	stageResult, err := probecore.RunProbeStages(probecore.StageWorkflowRequest{
 		Config: probecore.StageWorkflowConfig{
 			DisableDownload: cfg.DisableDownload, DisableResultLimit: request.DisableExport,
@@ -107,7 +115,7 @@ func (s *Service) runProbeGroup(ctx context.Context, request probeGroupRequest) 
 			Stage2Limit: cfg.HeadTestCount, Stage3Limit: cfg.Stage3Limit, TCPPort: cfg.TCPPort,
 		},
 		ConfigWarnings: warnings, DebugWarnings: debugWarnings, SourceDomains: request.SourceDomains, SourcePorts: request.SourcePorts,
-		Source: source, TaskContext: request.TaskContext,
+		Source: source, TaskContext: request.TaskContext, SkipStage1: true, Stage2Candidates: stage2Candidates,
 	}, probecore.StageWorkflowAdapter{
 		ConfigureProgress: func(info probecore.StageInfo) {
 			s.configureStageProgress(engine, baseHooks, request.TaskID, info, cfg.DownloadSuccessLimit)
@@ -135,9 +143,6 @@ func (s *Service) runProbeGroup(ctx context.Context, request probeGroupRequest) 
 		Now: s.now,
 		RunTCP: func() (utils.PingDelaySet, error) {
 			return s.runTCPWithMCIS(engine, request.MCISCandidates, source.Valid, reuseMCIS)
-		},
-		RunStage2TCP: func() (utils.PingDelaySet, error) {
-			return s.runStage2TCP(engine)
 		},
 		RunTrace:    func(input utils.PingDelaySet) utils.PingDelaySet { return s.runTrace(engine, input) },
 		RunDownload: func(input utils.PingDelaySet) utils.DownloadSpeedSet { return s.runDownload(engine, input) },
@@ -333,15 +338,6 @@ func (s *Service) runTCPWithMCIS(engine *task.Engine, candidates map[string]prob
 	return engine.FilterPingResults(result), nil
 }
 
-func (s *Service) runStage2TCP(engine *task.Engine) (utils.PingDelaySet, error) {
-	s.mu.RLock()
-	run := s.options.ProbeHooks.RunTCP
-	s.mu.RUnlock()
-	if run != nil { return run(engine) }
-	ping, err := engine.NewStage2Ping()
-	if err != nil { return nil, err }
-	return engine.FilterPingResults(ping.Run()), nil
-}
 
 func (s *Service) runTrace(engine *task.Engine, input utils.PingDelaySet) utils.PingDelaySet {
 	s.mu.RLock()

@@ -48,6 +48,7 @@ const (
 	traceFailureLatencyLimit     traceFailureReason = "trace_latency_limit"
 	traceFailureColoFilter       traceFailureReason = "colo_filter"
 	traceFailureSourceColoFilter traceFailureReason = "source_colo_filter"
+	traceFailureTCPFilter        traceFailureReason = "tcp_filter"
 	// traceFailureEdgeRestricted 与文件测速的 403/1034 共用同一个 reason，日志和界面只需认一种值。
 	traceFailureEdgeRestricted traceFailureReason = downloadReasonEdgeRestricted
 )
@@ -63,6 +64,9 @@ type traceProbeResult struct {
 	url           string
 	ignored       bool
 	rejectPayload map[string]any
+	tcpSent       int
+	tcpReceived   int
+	tcpDelay      time.Duration
 }
 
 // edgeIgnored 表示这颗 IP 在追踪阶段被 1034 拦下，且已按配置屏蔽（跳过、不重试、不计冷却）。
@@ -147,6 +151,11 @@ func (e *Engine) TestTraceAvailability(ipSet utils.PingDelaySet) (traceSet utils
 			probeStartedAt := time.Now()
 			probe := e.runTraceProbeWithRetry(item.IP)
 			traceDelay, colo, ok := probe.delay, probe.colo, probe.ok
+			if probe.tcpSent > 0 {
+				item.Sended = probe.tcpSent
+				item.Received = probe.tcpReceived
+				item.Delay = probe.tcpDelay
+			}
 			rejected := false
 			if ok && e.config.HeadMaxDelay > 0 && traceDelay > e.config.HeadMaxDelay {
 				ok = false
