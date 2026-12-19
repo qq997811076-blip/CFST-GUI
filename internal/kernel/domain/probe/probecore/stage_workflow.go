@@ -88,8 +88,9 @@ func RunProbeStages(req StageWorkflowRequest, adapter StageWorkflowAdapter) (Sta
 	}
 
 	completedStages := make([]string, 0, 3)
-	baseWarnings := append([]string(nil), req.ConfigWarnings...)
-	baseWarnings = append(baseWarnings, req.DebugWarnings...)
+	warnings := BuildProbeWarnings(req.Source)
+	warnings = append(warnings, req.ConfigWarnings...)
+	warnings = append(warnings, req.DebugWarnings...)
 
 	var tcpData utils.PingDelaySet
 	var traceData utils.PingDelaySet
@@ -101,14 +102,14 @@ func RunProbeStages(req StageWorkflowRequest, adapter StageWorkflowAdapter) (Sta
 		stage2Adapter := adapter
 		stage2Adapter.RunTCP = adapter.RunStage2TCP
 		tcpData, err = runTCPStage(stage2, stage2Adapter, now)
-		if err != nil { return failedStageWorkflowResult(req, baseWarnings, completedStages, StageTCP2), err }
+		if err != nil { return failedStageWorkflowResult(req, warnings, completedStages, StageTCP2), err }
 		completedStages = append(completedStages, StageTCP2)
 		traceData = tcpData
 	} else {
 		// Legacy workflow for callers that do not opt into the stage-2 TCP mode.
 		stage1 := StageInfo{Input: req.Source.ValidCount, Stage: StageTCP, Total: req.Source.ValidCount}
 		tcpData, err = runTCPStage(stage1, adapter, now)
-		if err != nil { return failedStageWorkflowResult(req, baseWarnings, completedStages, StageTCP), err }
+		if err != nil { return failedStageWorkflowResult(req, warnings, completedStages, StageTCP), err }
 		completedStages = append(completedStages, StageTCP)
 		if len(tcpData) > 0 {
 			traceInput := SortAndLimitPingDelaySet(tcpData, req.Config.Stage2Limit)
@@ -117,14 +118,11 @@ func RunProbeStages(req StageWorkflowRequest, adapter StageWorkflowAdapter) (Sta
 			if adapter.EstimateTraceTotal != nil { traceTotal = adapter.EstimateTraceTotal(len(traceInput)) }
 			stage2 := StageInfo{Stage: StageTrace, Input: len(traceInput), Total: traceTotal}
 			traceData, err = runTraceStage(stage2, traceInput, adapter, now)
-			if err != nil { return failedStageWorkflowResult(req, baseWarnings, completedStages, StageTrace), err }
+			if err != nil { return failedStageWorkflowResult(req, warnings, completedStages, StageTrace), err }
 			completedStages = append(completedStages, StageTrace)
 		}
 	}
 	if len(tcpData) == 0 {
-		warnings := BuildProbeWarnings(req.Source)
-		warnings = append(warnings, req.ConfigWarnings...)
-		warnings = append(warnings, req.DebugWarnings...)
 		warnings = append(warnings, i18n.Text("TCP 测试未获得可用候选，后续测速未执行。", "TCP test yielded no usable candidates; subsequent stages were skipped."))
 		currentStage := StageTCP
 		if adapter.RunStage2TCP != nil { currentStage = StageTCP2 }
