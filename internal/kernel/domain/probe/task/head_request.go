@@ -109,9 +109,6 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 	// 剩余 TCP 样本继续请求已选中的端点。每个请求都显式 close，
 	// 因此每次请求使用的都是 Trace 本身所需的真实 TCP 连接。
 	for _, endpoint := range endpoints {
-		if requests >= sampleTarget {
-			break
-		}
 		requests++
 		result := e.requestTraceEndpointWithTimeout(probeCtx, client, profile, ip, endpoint)
 		last = result
