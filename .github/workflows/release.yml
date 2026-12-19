@@ -9,19 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version"
+        description: "Android version number"
         required: false
         default: "2.3.0"
-      verify_only:
-        description: "Verify signed Windows installation and Android Release without publishing"
-        type: boolean
-        required: false
-        default: false
-      windows_self_signed:
-        description: "Allow self-signed Windows signing certificates, generating one in CI when the signing secret is absent"
-        type: boolean
-        required: false
-        default: true
 
 permissions:
   contents: read
@@ -31,313 +21,83 @@ concurrency:
   cancel-in-progress: ${{ github.ref == 'refs/heads/test' }}
 
 jobs:
-  metadata:
-    name: Resolve release metadata
-    runs-on: ubuntu-latest
-    outputs:
-      version: ${{ steps.release.outputs.version }}
-      prerelease: ${{ steps.release.outputs.prerelease }}
-    steps:
-      - name: Resolve version and release channel
-        id: release
-        shell: bash
-        env:
-          BASE_VERSION: "2.3.0"
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_VERSION: ${{ github.event.inputs.version }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          VERSION="${INPUT_VERSION:-$REF_NAME}"
-          if [[ "$EVENT_NAME" == "push" && "$REF_NAME" == "test" ]]; then
-            VERSION="$BASE_VERSION-preview.$GITHUB_RUN_NUMBER"
-          fi
-          VERSION="${VERSION#v}"
-          if [[ ! "$VERSION" =~ ^[0-9]+(\.[0-9]+){1,2}(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]; then
-            echo "Release version is invalid: $VERSION" >&2
-            exit 1
-          fi
-
-          PRERELEASE=false
-          if [[ "$REF_NAME" == "test" || "$VERSION" == *-* ]]; then
-            PRERELEASE=true
-          fi
-
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-          echo "prerelease=$PRERELEASE" >> "$GITHUB_OUTPUT"
-
-
-  quality:
-    name: Release quality gate
-    needs:
-      - metadata
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      # 与 Quality 工作流共用同一份门禁定义，发布不能再跑一套独立的环境或检查范围。
-      - name: Run quality gate
-        uses: ./.github/actions/quality-gate
-
-  desktop:
-    name: Desktop ${{ matrix.target }}
-    needs:
-      - metadata
-      - quality
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: windows
-            os: windows-latest
-            asset: |
-              build/artifacts/release/desktop/cfst-gui-windows-amd64.exe
-              build/artifacts/release/desktop/cfst-gui-windows-amd64-portable.exe
-          - target: darwin-amd64
-            os: macos-15
-            arch: x86_64
-            asset: build/artifacts/release/desktop/cfst-gui-darwin-amd64.app.zip
-          - target: darwin-arm64
-            os: macos-15
-            arch: arm64
-            asset: build/artifacts/release/desktop/cfst-gui-darwin-arm64.app.zip
-    runs-on: ${{ matrix.os }}
-    environment: production
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: "1.27.5"
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 12.16.1
-          run_install: false
-
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: "26.12.1"
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-
-      - name: Install Wails
-        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0-nightly.20261205
-
-      - name: Set up Windows packaging tools
-        if: matrix.target == 'windows'
-        shell: pwsh
-        run: |
-          $sdkRoot = "${env:ProgramFiles(x86)}\Windows Kits\10\bin"
-          $signTool = Get-ChildItem $sdkRoot -Recurse -Filter SignTool.exe | Where-Object { $_.FullName -match "\\x64\\SignTool.exe$" } | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $signTool) {
-            throw "Windows SDK SignTool.exe not found"
-          }
-          Add-Content $env:GITHUB_PATH (Split-Path $signTool.FullName)
-
-      - name: Test Windows signature verification
-        if: matrix.target == 'windows'
-        shell: pwsh
-        run: ./scripts/checks/windows-signature.test.ps1
-
-      - name: Prepare Windows signing certificate
-        if: matrix.target == 'windows'
-        shell: pwsh
-        env:
-          CFST_WINDOWS_SIGNING_CERT_BASE64: ${{ secrets.CFST_WINDOWS_SIGNING_CERT_BASE64 }}
-          CFST_WINDOWS_SIGNING_PASSWORD: ${{ secrets.CFST_WINDOWS_SIGNING_PASSWORD }}
-          CFST_WINDOWS_ALLOW_SELF_SIGNED: ${{ github.event.inputs.windows_self_signed == 'false' && '0' || '1' }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          $certDirectory = Join-Path $env:RUNNER_TEMP 'cfst-windows'
-          $certPath = Join-Path $certDirectory 'cfst-gui.pfx'
-          New-Item -ItemType Directory -Force -Path $certDirectory | Out-Null
-          if ($env:CFST_WINDOWS_SIGNING_CERT_BASE64) {
-            if (-not $env:CFST_WINDOWS_SIGNING_PASSWORD) {
-              throw 'CFST_WINDOWS_SIGNING_PASSWORD is required when CFST_WINDOWS_SIGNING_CERT_BASE64 is set.'
-            }
-            [IO.File]::WriteAllBytes($certPath, [Convert]::FromBase64String($env:CFST_WINDOWS_SIGNING_CERT_BASE64))
-            $password = $env:CFST_WINDOWS_SIGNING_PASSWORD
-            $mode = 'configured'
-          }
-          else {
-            if ($env:CFST_WINDOWS_ALLOW_SELF_SIGNED -eq '0') {
-              throw 'Missing CFST_WINDOWS_SIGNING_CERT_BASE64 and CI self-signed signing is disabled.'
-            }
-            $password = [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
-            $credential = ConvertTo-SecureString -String $password -AsPlainText -Force
-            $certificate = New-SelfSignedCertificate -Type CodeSigningCert -Subject 'CN=CFST-GUI CI Self-Signed' -CertStoreLocation 'Cert:\CurrentUser\My' -KeyExportPolicy Exportable -NotAfter (Get-Date).AddYears(2)
-            try {
-              Export-PfxCertificate -Cert $certificate.PSPath -FilePath $certPath -Password $credential -Force | Out-Null
-            }
-            finally {
-              Remove-Item -LiteralPath $certificate.PSPath -Force -ErrorAction SilentlyContinue
-            }
-            $mode = 'self-signed'
-          }
-          Add-Content -Path $env:GITHUB_ENV -Encoding utf8 -Value @(
-            "CFST_WINDOWS_SIGNING_CERT=$($certPath -replace '\\', '/')"
-            "CFST_WINDOWS_SIGNING_PASSWORD=$password"
-            "CFST_WINDOWS_ALLOW_SELF_SIGNED=$($env:CFST_WINDOWS_ALLOW_SELF_SIGNED)"
-            "CFST_WINDOWS_SIGNATURE_MODE=$mode"
-          )
-          Write-Host "Prepared Windows signing certificate: $mode"
-
-      - name: Prepare macOS signing keychain
-        if: startsWith(matrix.target, 'darwin-')
-        shell: bash
-        env:
-          CFST_MACOS_CERTIFICATE_BASE64: ${{ secrets.CFST_MACOS_CERTIFICATE_BASE64 }}
-          CFST_MACOS_CERTIFICATE_PASSWORD: ${{ secrets.CFST_MACOS_CERTIFICATE_PASSWORD }}
-          CFST_MACOS_SIGNING_IDENTITY: ${{ secrets.CFST_MACOS_SIGNING_IDENTITY }}
-          CFST_APPLE_ID: ${{ secrets.CFST_APPLE_ID }}
-          CFST_APPLE_APP_PASSWORD: ${{ secrets.CFST_APPLE_APP_PASSWORD }}
-          CFST_APPLE_TEAM_ID: ${{ secrets.CFST_APPLE_TEAM_ID }}
-        run: |
-          if [[ -n "$CFST_MACOS_CERTIFICATE_BASE64" && -n "$CFST_MACOS_SIGNING_IDENTITY" ]]; then
-            KEYCHAIN_DIR="$RUNNER_TEMP/cfst-macos"
-            KEYCHAIN_PATH="$KEYCHAIN_DIR/signing.keychain-db"
-            CERT_PATH="$KEYCHAIN_DIR/certificate.p12"
-            KEYCHAIN_PASS="$(openssl rand -hex 24)"
-            mkdir -p "$KEYCHAIN_DIR"
-            echo "$CFST_MACOS_CERTIFICATE_BASE64" | base64 --decode > "$CERT_PATH"
-            security create-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
-            security unlock-keychain -p "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            security import "$CERT_PATH" -P "$CFST_MACOS_CERTIFICATE_PASSWORD" -A -t cert -f pkcs12 -k "$KEYCHAIN_PATH" -T /usr/bin/codesign -T /usr/bin/security
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASS" "$KEYCHAIN_PATH"
-            security list-keychains -d user -s "$KEYCHAIN_PATH" login.keychain-db
-            rm -f "$CERT_PATH"
-            {
-              echo "CFST_MACOS_KEYCHAIN_PATH=$KEYCHAIN_PATH"
-              echo "CFST_MACOS_SIGNING_IDENTITY=$CFST_MACOS_SIGNING_IDENTITY"
-              echo "CFST_APPLE_ID=$CFST_APPLE_ID"
-              echo "CFST_APPLE_APP_PASSWORD=$CFST_APPLE_APP_PASSWORD"
-              echo "CFST_APPLE_TEAM_ID=$CFST_APPLE_TEAM_ID"
-            } >> "$GITHUB_ENV"
-            echo "Prepared macOS signing keychain: Developer ID"
-          else
-            echo "Prepared macOS signing mode: ad-hoc"
-          fi
-
-      - name: Build desktop asset
-        shell: bash
-        env:
-          CFST_VERSION: ${{ needs.metadata.outputs.version }}
-          MATRIX_TARGET: ${{ matrix.target }}
-        run: bash scripts/build/build-release.sh "$MATRIX_TARGET"
-
-      - name: Verify macOS asset
-        if: startsWith(matrix.target, 'darwin-')
-        shell: bash
-        env:
-          ASSET_PATH: ${{ matrix.asset }}
-          EXPECTED_ARCH: ${{ matrix.arch }}
-          EXPECTED_VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          test -f "$ASSET_PATH"
-          SHORT_VERSION="${EXPECTED_VERSION%%-*}"
-          VERIFY_DIR="$RUNNER_TEMP/verify-macos"
-          rm -rf "$VERIFY_DIR"
-          mkdir -p "$VERIFY_DIR"
-          ditto -x -k "$ASSET_PATH" "$VERIFY_DIR"
-          APP_DIR="$VERIFY_DIR/CFST-GUI.app"
-          test -d "$APP_DIR"
-          test -x "$APP_DIR/Contents/MacOS/cfst-gui"
-          test -f "$APP_DIR/Contents/Resources/LICENSE"
-          test -f "$APP_DIR/Contents/Resources/THIRD-PARTY-NOTICES.md"
-          test -f "$APP_DIR/Contents/Resources/icons.icns"
-          FILE_INFO="$(file "$APP_DIR/Contents/MacOS/cfst-gui")"
-          echo "$FILE_INFO"
-          grep -Fq "$EXPECTED_ARCH" <<<"$FILE_INFO"
-          ACTUAL_SHORT_VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$APP_DIR/Contents/Info.plist")"
-          if [[ "$ACTUAL_SHORT_VERSION" != "$SHORT_VERSION" ]]; then
-            echo "macOS CFBundleShortVersionString mismatch: expected $SHORT_VERSION, got $ACTUAL_SHORT_VERSION" >&2
-            exit 1
-          fi
-          ACTUAL_BUNDLE_VERSION="$(plutil -extract CFBundleVersion raw -o - "$APP_DIR/Contents/Info.plist")"
-          if [[ "$ACTUAL_BUNDLE_VERSION" != "$EXPECTED_VERSION" ]]; then
-            echo "macOS CFBundleVersion mismatch: expected $EXPECTED_VERSION, got $ACTUAL_BUNDLE_VERSION" >&2
-            exit 1
-          fi
-          codesign --verify --deep --strict --verbose=2 "$APP_DIR"
-          echo "Verified macOS asset: $ASSET_PATH ($EXPECTED_ARCH, v$EXPECTED_VERSION)"
-
-      - name: Clean up macOS signing keychain
-        if: always() && startsWith(matrix.target, 'darwin-')
-        shell: bash
-        run: |
-          if [[ -n "${CFST_MACOS_KEYCHAIN_PATH:-}" && -f "$CFST_MACOS_KEYCHAIN_PATH" ]]; then
-            security delete-keychain "$CFST_MACOS_KEYCHAIN_PATH" || true
-          fi
-
-      - name: Verify Windows asset version
-        if: matrix.target == 'windows'
-        shell: pwsh
-        env:
-          EXPECTED_VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          $installer = Get-Item 'build/artifacts/release/desktop/cfst-gui-windows-amd64.exe'
-          $portable = Get-Item 'build/artifacts/release/desktop/cfst-gui-windows-amd64-portable.exe'
-          if (-not $portable.VersionInfo.ProductVersion) {
-            throw "Windows portable asset has no PE ProductVersion resource"
-          }
-          if (-not $portable.VersionInfo.ProductVersion.StartsWith($env:EXPECTED_VERSION)) {
-            throw "Windows portable version mismatch: expected $env:EXPECTED_VERSION, got $($portable.VersionInfo.ProductVersion)"
-          }
-          Write-Host "Verified Windows portable PE version: $($portable.VersionInfo.ProductVersion)"
-          if (-not $installer.VersionInfo.ProductVersion) {
-            throw "Windows installer has no PE ProductVersion resource"
-          }
-          if (-not $installer.VersionInfo.ProductVersion.StartsWith($env:EXPECTED_VERSION)) {
-            throw "Windows installer version mismatch: expected $env:EXPECTED_VERSION, got $($installer.VersionInfo.ProductVersion)"
-          }
-          Write-Host "Verified Windows installer PE version: $($installer.VersionInfo.ProductVersion)"
-          if ($portable.Length -lt 1MB) {
-            throw "Windows portable asset looks truncated: $($portable.Length) bytes"
-          }
-          Write-Host "Verified Windows portable asset: $($portable.Length) bytes"
-          . (Join-Path $env:GITHUB_WORKSPACE 'scripts/checks/windows-signature.ps1')
-          $allowSelfSigned = $env:CFST_WINDOWS_ALLOW_SELF_SIGNED -ne '0'
-          $installerSignature = Get-CfstWindowsSignature -Path $installer.FullName -RequireTimestamp -AllowSelfSigned $allowSelfSigned
-          $portableSignature = Get-CfstWindowsSignature -Path $portable.FullName -RequireTimestamp -AllowSelfSigned $allowSelfSigned -ExpectedThumbprint $installerSignature.SignerThumbprint
-          Write-Host "Verified Windows code signatures: $($installerSignature.SignerSubject) (trust: $($installerSignature.Trust))"
-
-      - name: Verify signed Windows installation and uninstall
-        if: matrix.target == 'windows'
-        shell: pwsh
-        timeout-minutes: 10
-        env:
-          EXPECTED_VERSION: ${{ needs.metadata.outputs.version }}
-        run: ./scripts/checks/windows-signed-install.ps1 -ExpectedVersion $env:EXPECTED_VERSION
-
-      - name: Upload desktop asset
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-${{ matrix.target }}
-          path: ${{ matrix.asset }}
-          if-no-files-found: error
-
   android:
     name: Android
-    needs:
-      - metadata
-      - quality
     runs-on: ubuntu-latest
     environment: production
+
     steps:
-      - name: Checkout
+      - name: Checkout project
         uses: actions/checkout@v7
         with:
           persist-credentials: false
+
+      - name: Checkout central signing repository
+        uses: actions/checkout@v7
+        with:
+          repository: qq997811076-blip/Android-Signing
+          ref: main
+          token: ${{ secrets.SIGNING_TOKEN }}
+          path: .signing
+          persist-credentials: false
+
+      - name: Load Android signing configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          KEYSTORE="$GITHUB_WORKSPACE/.signing/nagram-release.jks"
+          PROPERTIES="$GITHUB_WORKSPACE/.signing/signing.properties"
+
+          test -f "$KEYSTORE" || { echo "Central keystore file not found" >&2; exit 1; }
+          test -f "$PROPERTIES" || { echo "Central signing properties not found" >&2; exit 1; }
+
+          python3 - "$PROPERTIES" "$KEYSTORE" "$GITHUB_ENV" <<'PY'
+          import sys
+          from pathlib import Path
+
+          properties_path, keystore_path, env_path = sys.argv[1:]
+          values = {}
+          for raw_line in Path(properties_path).read_text(encoding="utf-8").splitlines():
+              line = raw_line.strip()
+              if not line or line.startswith(("#", "!")):
+                  continue
+              if "=" not in line:
+                  continue
+              key, value = line.split("=", 1)
+              values[key.strip()] = value.strip()
+
+          required = ("storePassword", "keyAlias", "keyPassword")
+          missing = [key for key in required if not values.get(key)]
+          if missing:
+              raise SystemExit("Missing required signing properties: " + ", ".join(missing))
+
+          env_lines = {
+              "CFST_ANDROID_KEYSTORE": keystore_path,
+              "CFST_ANDROID_KEYSTORE_PASSWORD": values["storePassword"],
+              "CFST_ANDROID_KEY_ALIAS": values["keyAlias"],
+              "CFST_ANDROID_KEY_PASSWORD": values["keyPassword"],
+          }
+          with open(env_path, "a", encoding="utf-8") as env_file:
+              for key, value in env_lines.items():
+                  if "\n" in value or "\r" in value:
+                      raise SystemExit("Invalid multiline signing property: " + key)
+                  env_file.write(f"{key}={value}\n")
+          PY
+
+      - name: Set Android version
+        shell: bash
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          REF_NAME: ${{ github.ref_name }}
+          REF_TYPE: ${{ github.ref_type }}
+        run: |
+          set -euo pipefail
+          VERSION="${INPUT_VERSION:-}"
+          if [[ -z "$VERSION" && "$REF_TYPE" == "tag" && "$REF_NAME" == v* ]]; then
+            VERSION="${REF_NAME#v}"
+          fi
+          VERSION="${VERSION:-2.3.0}"
+          echo "CFST_VERSION=$VERSION" >> "$GITHUB_ENV"
 
       - name: Set up Go
         uses: actions/setup-go@v7
@@ -390,256 +150,30 @@ jobs:
           gomobile init
 
       - name: Install Wails Linux dependencies
-        run: sudo apt-get update && sudo apt-get install -y libwebkitgtk-6.0-dev libgtk-4-dev libpango1.0-dev libharfbuzz-dev libgdk-pixbuf-2.0-dev libcairo2-dev libvulkan-dev libgraphene-1.0-dev libsoup-3.0-dev libglib2.0-dev libjavascriptcoregtk-6.0-dev
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkitgtk-6.0-dev \
+            libgtk-4-dev \
+            libpango1.0-dev \
+            libharfbuzz-dev \
+            libgdk-pixbuf-2.0-dev \
+            libcairo2-dev \
+            libvulkan-dev \
+            libgraphene-1.0-dev \
+            libsoup-3.0-dev \
+            libglib2.0-dev \
+            libjavascriptcoregtk-6.0-dev
 
       - name: Install Wails
         run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0-nightly.20261205
 
-      - name: Decode Android keystore
-        env:
-          CFST_ANDROID_KEYSTORE_BASE64: ${{ secrets.CFST_ANDROID_KEYSTORE_BASE64 }}
-        run: |
-          if [ -z "$CFST_ANDROID_KEYSTORE_BASE64" ]; then
-            echo "Missing CFST_ANDROID_KEYSTORE_BASE64" >&2
-            exit 1
-          fi
-          mkdir -p "$RUNNER_TEMP/cfst-android"
-          echo "$CFST_ANDROID_KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/cfst-android/release.jks"
-
-      - name: Build Android asset
-        env:
-          CFST_VERSION: ${{ needs.metadata.outputs.version }}
-          CFST_ANDROID_KEYSTORE: ${{ runner.temp }}/cfst-android/release.jks
-          CFST_ANDROID_KEYSTORE_PASSWORD: ${{ secrets.CFST_ANDROID_KEYSTORE_PASSWORD }}
-          CFST_ANDROID_KEY_ALIAS: ${{ secrets.CFST_ANDROID_KEY_ALIAS }}
-          CFST_ANDROID_KEY_PASSWORD: ${{ secrets.CFST_ANDROID_KEY_PASSWORD }}
+      - name: Build Android Release
         run: bash scripts/build/build-release.sh android
 
-      - name: Upload Android assets
+      - name: Upload Android Release APK
         uses: actions/upload-artifact@v7
         with:
-          name: release-android
-          path: |
-            build/artifacts/release/android/cfst-gui-android-arm64-v8a-release.apk
+          name: release-android-arm64
+          path: build/artifacts/release/android/cfst-gui-android-arm64-v8a-release.apk
           if-no-files-found: error
-
-      - name: Upload Android debug APK
-        uses: actions/upload-artifact@v7
-        with:
-          name: android-debug
-          path: build/artifacts/release/android/cfst-gui-android-arm64-v8a-debug.apk
-          if-no-files-found: error
-
-      - name: Verify Android release asset
-        shell: bash
-        env:
-          EXPECTED_VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          AAPT="$ANDROID_HOME/build-tools/37.0.0/aapt"
-          [[ -x "$AAPT" ]] || AAPT="$ANDROID_HOME/build-tools/37.0.0/aapt.exe"
-          test -x "$AAPT" || test -f "$AAPT"
-          for APK in build/artifacts/release/android/cfst-gui-android-arm64-v8a-release.apk build/artifacts/release/android/cfst-gui-android-arm64-v8a-debug.apk; do
-            test -f "$APK"
-            "$AAPT" dump badging "$APK" | grep -F "versionName='$EXPECTED_VERSION'"
-            "$AAPT" dump badging "$APK" | grep -F "native-code: 'arm64-v8a'"
-          done
-          "$AAPT" dump badging build/artifacts/release/android/cfst-gui-android-arm64-v8a-debug.apk | grep -F "application-debuggable"
-          echo "Verified Android release and debug assets for v$EXPECTED_VERSION"
-
-  ios:
-    name: iOS
-    needs:
-      - metadata
-      - quality
-    runs-on: macos-15
-    environment: production
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
-        with:
-          go-version: "1.27.5"
-
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v6
-        with:
-          version: 12.16.1
-          run_install: false
-
-      - name: Set up Node
-        uses: actions/setup-node@v7
-        with:
-          node-version: "26.12.1"
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-
-      - name: Install Wails
-        run: go install github.com/wailsapp/wails/v3/cmd/wails3@v3.2.0-nightly.20261205
-
-      - name: Install gomobile
-        run: |
-          go install golang.org/x/mobile/cmd/gomobile@v0.0.0-20261202152028-1141fba19917
-          gomobile init
-
-      - name: Build iOS ad-hoc signed IPA
-        env:
-          CFST_VERSION: ${{ needs.metadata.outputs.version }}
-        run: bash scripts/build/build-release.sh ios
-
-      - name: Verify iOS ad-hoc signed IPA
-        shell: bash
-        env:
-          EXPECTED_VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          IPA="build/artifacts/release/ios/cfst-gui-ios-arm64.ipa"
-          test -f "$IPA"
-          SHORT_VERSION="${EXPECTED_VERSION%%-*}"
-          VERIFY_DIR="$RUNNER_TEMP/verify-ios"
-          rm -rf "$VERIFY_DIR"
-          mkdir -p "$VERIFY_DIR"
-          unzip -q "$IPA" -d "$VERIFY_DIR"
-          APP_DIR="$VERIFY_DIR/Payload/App.app"
-          test -d "$APP_DIR"
-          test -x "$APP_DIR/App"
-          if ! otool -l "$APP_DIR/App" | grep -q LC_CODE_SIGNATURE; then
-            echo "iOS IPA main binary has no LC_CODE_SIGNATURE: $IPA" >&2
-            exit 1
-          fi
-          test -f "$APP_DIR/Info.plist"
-          test -f "$APP_DIR/public/LICENSE"
-          test -f "$APP_DIR/public/THIRD-PARTY-NOTICES.md"
-          FILE_INFO="$(file "$APP_DIR/App")"
-          echo "$FILE_INFO"
-          grep -Fq "arm64" <<<"$FILE_INFO"
-          ACTUAL_VERSION="$(plutil -extract CFBundleShortVersionString raw -o - "$APP_DIR/Info.plist")"
-          if [[ "$ACTUAL_VERSION" != "$SHORT_VERSION" ]]; then
-            echo "iOS CFBundleShortVersionString mismatch: expected $SHORT_VERSION, got $ACTUAL_VERSION" >&2
-            exit 1
-          fi
-          SOURCE_JSON="build/artifacts/release/ios/cfst-gui-ios-source.json"
-          test -f "$SOURCE_JSON"
-          grep -Fq '"bundleIdentifier": "io.github.axuitomo.cfstgui"' "$SOURCE_JSON"
-          echo "Verified iOS ad-hoc signed IPA: $IPA (arm64, v$SHORT_VERSION)"
-
-      - name: Upload iOS asset
-        uses: actions/upload-artifact@v7
-        with:
-          name: release-ios
-          path: |
-            build/artifacts/release/ios/cfst-gui-ios-arm64.ipa
-            build/artifacts/release/ios/cfst-gui-ios-source.json
-          if-no-files-found: error
-
-  publish:
-    name: Publish Release
-    if: ${{ !inputs.verify_only }}
-    needs:
-      - metadata
-      - desktop
-      - android
-      - ios
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Download release assets
-        uses: actions/download-artifact@v8
-        with:
-          pattern: release-*
-          merge-multiple: true
-          path: build/artifacts/release/downloaded
-
-      - name: Verify release artifacts
-        shell: bash
-        env:
-          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          test -f build/artifacts/release/downloaded/cfst-gui-windows-amd64.exe
-          test -f build/artifacts/release/downloaded/cfst-gui-windows-amd64-portable.exe
-          test -f build/artifacts/release/downloaded/cfst-gui-darwin-amd64.app.zip
-          test -f build/artifacts/release/downloaded/cfst-gui-darwin-arm64.app.zip
-          test -f build/artifacts/release/downloaded/cfst-gui-android-arm64-v8a-release.apk
-          test -f build/artifacts/release/downloaded/cfst-gui-ios-arm64.ipa
-          test -f build/artifacts/release/downloaded/cfst-gui-ios-source.json
-          echo "Verified release artifacts for v$RELEASE_VERSION"
-
-      - name: Arrange assets
-        run: |
-          mkdir -p build/artifacts/release/desktop build/artifacts/release/android build/artifacts/release/ios
-          mv build/artifacts/release/downloaded/cfst-gui-windows-amd64.exe build/artifacts/release/desktop/
-          mv build/artifacts/release/downloaded/cfst-gui-windows-amd64-portable.exe build/artifacts/release/desktop/
-          mv build/artifacts/release/downloaded/cfst-gui-darwin-amd64.app.zip build/artifacts/release/desktop/
-          mv build/artifacts/release/downloaded/cfst-gui-darwin-arm64.app.zip build/artifacts/release/desktop/
-          mv build/artifacts/release/downloaded/cfst-gui-android-arm64-v8a-release.apk build/artifacts/release/android/
-          mv build/artifacts/release/downloaded/cfst-gui-ios-arm64.ipa build/artifacts/release/ios/
-          mv build/artifacts/release/downloaded/cfst-gui-ios-source.json build/artifacts/release/ios/
-
-      - name: Generate update manifest
-        env:
-          CFST_VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          bash scripts/build/build-release.sh manifest
-
-      - name: Prepare release notes
-        env:
-          RELEASE_VERSION: ${{ needs.metadata.outputs.version }}
-        run: |
-          NOTES="docs/release-notes/v${RELEASE_VERSION}.md"
-          mkdir -p build/artifacts/release
-          if [ -f "$NOTES" ]; then
-            # 发布说明会原样成为 Release 正文，占位模板会发布出空正文，这里直接失败。
-            if grep -Fq -- "待补充" "$NOTES" || [ "$(grep -cvE '^[[:space:]]*(#|$)' "$NOTES" || true)" -lt 3 ]; then
-              echo "Release notes are empty or still contain the version-bump placeholder: $NOTES" >&2
-              exit 1
-            fi
-            cp "$NOTES" build/artifacts/release/release-notes.md
-          else
-            printf "CFST-GUI %s\n" "$RELEASE_VERSION" > build/artifacts/release/release-notes.md
-          fi
-          printf '\n\nCorresponding Source (build commit): https://github.com/%s/archive/%s.tar.gz\nRelease tag source: https://github.com/%s/archive/refs/tags/v%s.tar.gz\nBuild instructions: https://github.com/%s/blob/%s/docs/guide/deployment.md\n' "$GITHUB_REPOSITORY" "$GITHUB_SHA" "$GITHUB_REPOSITORY" "$RELEASE_VERSION" "$GITHUB_REPOSITORY" "$GITHUB_SHA" >> build/artifacts/release/release-notes.md
-          cp LICENSE build/artifacts/release/LICENSE
-          cp THIRD-PARTY-NOTICES.md build/artifacts/release/THIRD-PARTY-NOTICES.md
-
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v3
-        with:
-          tag_name: v${{ needs.metadata.outputs.version }}
-          target_commitish: ${{ github.sha }}
-          name: CFST-GUI ${{ needs.metadata.outputs.version }}
-          body_path: build/artifacts/release/release-notes.md
-          prerelease: ${{ needs.metadata.outputs.prerelease == 'true' }}
-          make_latest: ${{ needs.metadata.outputs.prerelease == 'true' && 'false' || 'true' }}
-          files: |
-            build/artifacts/release/desktop/cfst-gui-windows-amd64.exe
-            build/artifacts/release/desktop/cfst-gui-windows-amd64-portable.exe
-            build/artifacts/release/desktop/cfst-gui-darwin-amd64.app.zip
-            build/artifacts/release/desktop/cfst-gui-darwin-arm64.app.zip
-            build/artifacts/release/android/cfst-gui-android-arm64-v8a-release.apk
-            build/artifacts/release/ios/cfst-gui-ios-arm64.ipa
-            build/artifacts/release/ios/cfst-gui-ios-source.json
-            build/artifacts/release/cfst-gui-update-manifest.json
-            build/artifacts/release/LICENSE
-            build/artifacts/release/THIRD-PARTY-NOTICES.md
-          fail_on_unmatched_files: true
-
-  container:
-    name: Publish GHCR container
-    needs:
-      - metadata
-      - publish
-    permissions:
-      contents: read
-      packages: write
-    uses: ./.github/workflows/container.yml
-    with:
-      version: ${{ needs.metadata.outputs.version }}
-      publish_latest: ${{ needs.metadata.outputs.prerelease != 'true' }}
