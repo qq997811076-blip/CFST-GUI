@@ -115,7 +115,7 @@ func DefaultProbeConfig() ProbeConfig {
 		MCISBudget:                    0,
 		MCISConcurrency:               0,
 		Routines:                      200,
-		HeadRoutines:                  task.MaxTraceRoutines,
+		HeadRoutines:                  task.DefaultTraceRoutines,
 		PingTimes:                     4,
 		SkipFirstLatency:              true,
 		EventThrottleMS:               defaultProbeEventThrottleMS,
@@ -223,11 +223,7 @@ func NormalizeProbeConfig(cfg ProbeConfig, options ProbeConfigNormalizeOptions) 
 	}
 	normalizedHeadRoutines := task.NormalizeTraceRoutines(cfg.HeadRoutines)
 	if normalizedHeadRoutines != cfg.HeadRoutines {
-		if cfg.HeadRoutines > task.MaxTraceRoutines {
-			warn("追踪并发线程最大支持 %d，已改为 %d。", "Trace concurrency threads support at most %d; changed to %d.", task.MaxTraceRoutines, normalizedHeadRoutines)
-		} else {
-			warn("追踪并发线程必须大于 0，已改为 %d。", "Trace concurrency threads must be greater than 0; changed to %d.", normalizedHeadRoutines)
-		}
+		warn("追踪并发线程必须大于 0，已改为 %d。", "Trace concurrency threads must be greater than 0; changed to %d.", normalizedHeadRoutines)
 	}
 	cfg.HeadRoutines = normalizedHeadRoutines
 	if cfg.PingTimes <= 0 {
