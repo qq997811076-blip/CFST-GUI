@@ -13,7 +13,6 @@ import {
   DEFAULT_PROBE_TRACE_THREADS,
   DEFAULT_SOURCE_POOL_LIMIT,
   MAX_LOSS_RATE,
-  MAX_PROBE_TRACE_THREADS,
   MAX_SOURCE_POOL_LIMIT,
   MIN_PROBE_PING_TIMES,
   type SettingsForm,
@@ -140,7 +139,7 @@ export function buildConfigSnapshot<S extends { status_text: string }>(input: Co
     probe: {
       concurrency: {
         stage1: positiveCount(input.settings.probeConcurrencyStage1, 200, 1000),
-        stage2: positiveCount(input.settings.probeConcurrencyStage2, DEFAULT_PROBE_TRACE_THREADS, MAX_PROBE_TRACE_THREADS),
+        stage2: positiveCount(input.settings.probeConcurrencyStage2, DEFAULT_PROBE_TRACE_THREADS),
         stage3: positiveCount(input.settings.probeConcurrencyStage3, 1, 16),
       },
       mcis: {
