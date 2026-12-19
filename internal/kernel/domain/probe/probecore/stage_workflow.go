@@ -101,10 +101,14 @@ func RunProbeStages(req StageWorkflowRequest, adapter StageWorkflowAdapter) (Sta
 		traceInput := SortAndLimitPingDelaySet(req.Stage2Candidates, req.Config.Stage2Limit)
 		adapter.emitStageTruncation(StageTrace, "stage2_limit", len(req.Stage2Candidates), len(traceInput), req.Config.Stage2Limit)
 		traceTotal := len(traceInput)
-		if adapter.EstimateTraceTotal != nil { traceTotal = adapter.EstimateTraceTotal(len(traceInput)) }
+		if adapter.EstimateTraceTotal != nil {
+			traceTotal = adapter.EstimateTraceTotal(len(traceInput))
+		}
 		stage2 := StageInfo{Stage: StageTrace, Input: len(traceInput), Total: traceTotal}
 		traceData, err = runTraceStage(stage2, traceInput, adapter, now)
-		if err != nil { return failedStageWorkflowResult(req, warnings, completedStages, StageTrace), err }
+		if err != nil {
+			return failedStageWorkflowResult(req, warnings, completedStages, StageTrace), err
+		}
 		completedStages = append(completedStages, StageTrace)
 	} else {
 		stage1 := StageInfo{Input: req.Source.ValidCount, Stage: StageTCP, Total: req.Source.ValidCount}
@@ -125,7 +129,9 @@ func RunProbeStages(req StageWorkflowRequest, adapter StageWorkflowAdapter) (Sta
 	if len(traceData) == 0 {
 		warnings = append(warnings, i18n.Text("第二阶段没有获得同时通过 TCP 与 Trace 条件的候选，后续测速未执行。", "Stage 2 produced no candidates passing both TCP and Trace checks; subsequent speed testing was skipped."))
 		currentStage := StageTrace
-		if !req.SkipStage1 { currentStage = StageTCP }
+		if !req.SkipStage1 && len(tcpData) == 0 {
+			currentStage = StageTCP
+		}
 		return emptyStageWorkflowResult(req, warnings, completedStages, currentStage), nil
 	}
 	resultData := []utils.CloudflareIPData(traceData)
