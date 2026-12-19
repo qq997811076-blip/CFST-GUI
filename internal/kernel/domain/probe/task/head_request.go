@@ -92,26 +92,33 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 
 	endpoints := e.traceEndpointsForIP(ip)
 	if len(endpoints) == 0 {
-		return traceProbeResult{reason: traceFailureRequest}
+		return collectRemainingTCP(traceProbeResult{reason: traceFailureRequest})
 	}
 	sampleTarget := e.config.PingTimes
 	if sampleTarget <= 0 {
 		sampleTarget = 1
 	}
 	requests := 0
+	sampleEndpoint := endpoints[0]
+	collectRemainingTCP := func(result traceProbeResult) traceProbeResult {
+		// 额外样本仍然通过原有 Trace HTTP 请求建立 TCP 连接；
+		// 这些补充请求只用于 TCP 采样，不覆盖原有 Trace 的判定结果。
+		for requests < sampleTarget {
+			requests++
+			extra := e.requestTraceEndpointWithTimeout(probeCtx, client, profile, ip, sampleEndpoint)
+			if extra.reason == traceFailureInterrupted {
+				return traceProbeResult{errorText: extra.errorText, reason: extra.reason, url: extra.url}
+			}
+		}
+		return result
+	}
 	var firstOK traceEndpointResult
 	var hasFirstOK bool
-	var selectedColo *traceEndpointResult
-	selectedEndpoint := endpoints[0]
 	var last traceEndpointResult
-
-	// 先按原有顺序各尝试一次 Trace 端点，保留原来的端点回退行为；
-	// 剩余 TCP 样本继续请求已选中的端点。每个请求都显式 close，
-	// 因此每次请求使用的都是 Trace 本身所需的真实 TCP 连接。
 	for _, endpoint := range endpoints {
 		requests++
-		result := e.requestTraceEndpointWithTimeout(probeCtx, client, profile, ip, endpoint)
-		last = result
+		last = e.requestTraceEndpointWithTimeout(probeCtx, client, profile, ip, endpoint)
+		result := last
 		if result.reason == traceFailureInterrupted {
 			return traceProbeResult{errorText: result.errorText, reason: result.reason, url: result.url}
 		}
@@ -122,53 +129,23 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 			return traceProbeResult{errorText: result.errorText, reason: result.reason, retryAfter: result.retryAfter, statusCode: result.statusCode, url: result.url, rejectPayload: result.rejectPayload}
 		}
 		if result.reason == traceFailureEdgeRestricted {
+			// 保留原有 1034 立即收口行为，不为已淘汰的 IP 追加采样请求。
 			return traceProbeResult{reason: result.reason, ignored: result.ignored, statusCode: result.statusCode, url: result.url}
 		}
 		if !result.ok {
+			if !hasFirstOK {
+				sampleEndpoint = endpoint
+			}
 			continue
 		}
-		selectedEndpoint = endpoint
+		sampleEndpoint = endpoint
 		if result.colo != "" {
-			copyResult := result
-			selectedColo = &copyResult
-			break
+			return collectRemainingTCP(e.traceResultForColo(ip, result.delay, result.colo, result.statusCode, result.url))
 		}
 		if !hasFirstOK {
 			firstOK = result
 			hasFirstOK = true
 		}
-	}
-
-	// TCP 发包次数是唯一融合进第二阶段执行过程的 TCP 参数。
-	// 通过重复原有 Trace HTTP 请求来获得对应数量的真实 TCP 连接，
-	// 不另建 TCP 探测连接，也不改变 Trace 的地区码/状态码判定规则。
-	for requests < sampleTarget {
-		requests++
-		result := e.requestTraceEndpointWithTimeout(probeCtx, client, profile, ip, selectedEndpoint)
-		last = result
-		if result.reason == traceFailureInterrupted {
-			return traceProbeResult{errorText: result.errorText, reason: result.reason, url: result.url}
-		}
-		if result.reason == traceFailureRateLimited {
-			if result.diagnostic != nil {
-				e.emitTraceDiagnostic(*result.diagnostic)
-			}
-			return traceProbeResult{errorText: result.errorText, reason: result.reason, retryAfter: result.retryAfter, statusCode: result.statusCode, url: result.url, rejectPayload: result.rejectPayload}
-		}
-		if result.reason == traceFailureEdgeRestricted {
-			return traceProbeResult{reason: result.reason, ignored: result.ignored, statusCode: result.statusCode, url: result.url}
-		}
-		if result.ok && result.colo != "" && selectedColo == nil {
-			copyResult := result
-			selectedColo = &copyResult
-		}
-		if result.ok && !hasFirstOK {
-			firstOK = result
-			hasFirstOK = true
-		}
-	}
-	if selectedColo != nil {
-		return e.traceResultForColo(ip, selectedColo.delay, selectedColo.colo, selectedColo.statusCode, selectedColo.url)
 	}
 
 	if colo := e.lookupColoFromDictionary(ip); colo != "" {
@@ -178,7 +155,7 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 			delay = firstOK.delay
 			statusCode = firstOK.statusCode
 		}
-		return e.traceResultForColo(ip, delay, colo, statusCode, firstOK.url)
+		return collectRemainingTCP(e.traceResultForColo(ip, delay, colo, statusCode, firstOK.url))
 	}
 	if hasFirstOK {
 		if e.sourceRequiresColo(ip) {
@@ -188,11 +165,11 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 				StatusCode: firstOK.statusCode,
 				URL:        firstOK.url,
 			})
-			return traceProbeResult{reason: traceFailureSourceColoFilter, statusCode: firstOK.statusCode, url: firstOK.url}
+			return collectRemainingTCP(traceProbeResult{reason: traceFailureSourceColoFilter, statusCode: firstOK.statusCode, url: firstOK.url})
 		}
 		if e.config.TraceCFColo != "" {
 			if _, allowed := e.configuredColoAllowed(""); allowed {
-				return traceProbeResult{delay: firstOK.delay, ok: true, statusCode: firstOK.statusCode, url: firstOK.url}
+				return collectRemainingTCP(traceProbeResult{delay: firstOK.delay, ok: true, statusCode: firstOK.statusCode, url: firstOK.url})
 			}
 			e.emitTraceDiagnostic(TraceDiagnostic{
 				IP:         ip.String(),
@@ -200,22 +177,22 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 				StatusCode: firstOK.statusCode,
 				URL:        firstOK.url,
 			})
-			return traceProbeResult{reason: traceFailureColoFilter, statusCode: firstOK.statusCode, url: firstOK.url}
+			return collectRemainingTCP(traceProbeResult{reason: traceFailureColoFilter, statusCode: firstOK.statusCode, url: firstOK.url})
 		}
-		return traceProbeResult{delay: firstOK.delay, ok: true, statusCode: firstOK.statusCode, url: firstOK.url}
+		return collectRemainingTCP(traceProbeResult{delay: firstOK.delay, ok: true, statusCode: firstOK.statusCode, url: firstOK.url})
 	}
 	if last.reason != "" {
 		if last.diagnostic != nil {
 			e.emitTraceDiagnostic(*last.diagnostic)
 		}
-		return traceProbeResult{
+		return collectRemainingTCP(traceProbeResult{
 			errorText:     last.errorText,
 			reason:        last.reason,
 			retryAfter:    last.retryAfter,
 			statusCode:    last.statusCode,
 			url:           last.url,
 			rejectPayload: last.rejectPayload,
-		}
+		})
 	}
 	return traceProbeResult{reason: traceFailureRequest}
 }
