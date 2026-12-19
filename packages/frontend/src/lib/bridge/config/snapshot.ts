@@ -1,5 +1,5 @@
 // 配置快照的组装：把各域归一化结果拼成完整 ConfigSnapshot。
-import { clampInteger, clampNumber, isObject, nonNegativeInteger, nonNegativeNumber, positiveInteger, toBoolean, toObjectRecord, toStringArray, toStringValue, toUnknownArray } from "../values";
+import { clampInteger, clampNumber, isObject, nonNegativeInteger, nonNegativeNumber, positiveInteger, toBoolean, toInteger, toObjectRecord, toStringArray, toStringValue, toUnknownArray } from "../values";
 import { resolveSourceGroupIPMode } from "../../sources/groups";
 import type { ConfigSnapshot, GitHubConfigSnapshot, SourceProfileUpdatePayload } from "../types";
 import { DEFAULT_CLOUDFLARE_UPLOAD_TOP_N, DEFAULT_DOH_URL, DEFAULT_ECH_DOMAIN, DEFAULT_GITHUB_UPLOAD_TOP_N, DEFAULT_MAX_LOSS_RATE, DEFAULT_SOURCE_POOL_LIMIT, DEFAULT_TELEGRAM_NOTIFICATION_TOP_N, MAX_LOSS_RATE, MAX_SOURCE_POOL_LIMIT, MAX_TELEGRAM_NOTIFICATION_TOP_N, MIN_PROBE_PING_TIMES } from "./defaults";
@@ -248,7 +248,7 @@ export function normalizeConfigSnapshot(input: unknown): ConfigSnapshot {
     probe: {
       concurrency: {
         stage1: positiveInteger(concurrency.stage1, 200, 1000),
-        stage2: clampInteger(concurrency.stage2, 6, 1, 100),
+        stage2: Math.max(1, toInteger(concurrency.stage2, 6)),
         stage3: positiveInteger(concurrency.stage3 ?? concurrency.stage3Concurrency, 1, 16),
       },
       mcis: {
