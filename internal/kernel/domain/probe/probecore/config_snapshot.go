@@ -65,7 +65,7 @@ func DefaultConfigSnapshot(options ConfigSnapshotOptions) map[string]any {
 	probe := map[string]any{
 		"concurrency": map[string]any{
 			"stage1": options.DefaultProbeRoutines,
-			"stage2": task.MaxTraceRoutines,
+			"stage2": task.DefaultTraceRoutines,
 			"stage3": 1,
 		},
 		"mcis": map[string]any{
