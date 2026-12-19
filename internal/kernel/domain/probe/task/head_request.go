@@ -15,7 +15,6 @@ import (
 	"github.com/axuitomo/CFST-GUI/internal/kernel/infra/httpcfg"
 	"github.com/axuitomo/CFST-GUI/internal/kernel/infra/httpclient"
 	"github.com/axuitomo/CFST-GUI/internal/kernel/infra/i18n"
-	"github.com/axuitomo/CFST-GUI/internal/kernel/infra/utils"
 )
 
 type traceEndpointResult struct {
@@ -70,19 +69,7 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 		tcpStatsMu.Unlock()
 		probeResult.tcpSent, probeResult.tcpReceived = sent, received
 		if received > 0 { probeResult.tcpDelay = delayTotal / time.Duration(received) }
-		ping := utils.PingDelaySet{utils.CloudflareIPData{PingData: &utils.PingData{
-			IP: ip, Sended: sent, Received: received, Delay: probeResult.tcpDelay,
-		}}}
-		if len(e.FilterPingResults(ping)) == 0 && probeResult.reason != traceFailureInterrupted && probeResult.reason != traceFailureEdgeRestricted {
-			probeResult.ok = false
-			probeResult.reason = traceFailureTCPFilter
-			e.debugEvent("stage.reject", map[string]any{
-				"ip": ip.String(),
-				"message": i18n.Text("Trace 使用的 TCP 连接未通过 TCP 延迟或丢包率条件，淘汰该 IP。", "The TCP connection used by Trace failed TCP latency or packet-loss filters; IP eliminated."),
-				"reason": string(traceFailureTCPFilter), "stage": "stage2_trace",
-				"tcp": map[string]any{"delay_ms": probeResult.tcpDelay.Seconds()*1000, "received": received, "sent": sent},
-			})
-		}
+
 	}()
 	client := httpclient.NewClient(httpclient.Options{
 		// 追踪是小文本请求：QUIC 握手失败（UDP 443 被封或被代理截走）会吃满

@@ -312,8 +312,30 @@ func (e *Engine) emitTraceDiagnostic(diagnostic TraceDiagnostic) {
 	}
 }
 
-func (e *Engine) runTraceProbeWithRetry(ip *net.IPAddr) traceProbeResult {
-	var result traceProbeResult
+func (e *Engine) runTraceProbeWithRetry(ip *net.IPAddr) (result traceProbeResult) {
+	var tcpSent, tcpReceived int
+	var tcpDelayTotal time.Duration
+	defer func() {
+		result.tcpSent, result.tcpReceived = tcpSent, tcpReceived
+		if tcpReceived > 0 {
+			result.tcpDelay = tcpDelayTotal / time.Duration(tcpReceived)
+		}
+		if tcpSent > 0 && result.reason != traceFailureInterrupted && !result.edgeIgnored() {
+			ping := utils.PingDelaySet{utils.CloudflareIPData{PingData: &utils.PingData{
+				IP: ip, Sended: tcpSent, Received: tcpReceived, Delay: result.tcpDelay,
+			}}}
+			if len(e.FilterPingResults(ping)) == 0 {
+				result.ok = false
+				result.reason = traceFailureTCPFilter
+				e.debugEvent("stage.reject", map[string]any{
+					"ip": ip.String(),
+					"message": i18n.Text("Trace 使用的 TCP 连接未通过 TCP 延迟或丢包率条件，淘汰该 IP。", "The TCP connections used by Trace failed TCP latency or packet-loss filters; IP eliminated."),
+					"reason": string(traceFailureTCPFilter), "stage": "stage2_trace",
+					"tcp": map[string]any{"delay_ms": result.tcpDelay.Seconds()*1000, "received": tcpReceived, "sent": tcpSent},
+				})
+			}
+		}
+	}()
 	attempt := 1
 	stage := "stage2_trace"
 	ipText := ip.String()
@@ -326,6 +348,11 @@ func (e *Engine) runTraceProbeWithRetry(ip *net.IPAddr) traceProbeResult {
 			result = e.traceProbe(e, ip)
 		} else {
 			result = e.traceProbeIP(ip)
+		}
+		tcpSent += result.tcpSent
+		tcpReceived += result.tcpReceived
+		if result.tcpReceived > 0 {
+			tcpDelayTotal += result.tcpDelay * time.Duration(result.tcpReceived)
 		}
 		if result.reason == traceFailureInterrupted {
 			// 暂停打断不应被计作真实失败，恢复后重试当前 IP。
