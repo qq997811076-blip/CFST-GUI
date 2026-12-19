@@ -13,10 +13,8 @@ import (
 )
 
 const (
-	// 追踪阶段并发上限。实测一次 1915 颗候选的跑法在 30 并发下被 2s 超时拖成 100 秒，
-	// 每颗 IP 打的是不同边缘节点，并发抬到 100 不共享同一个限流桶（429 仍走既有退避）。
-	MaxHeadRoutines      = 100
-	MaxTraceRoutines     = MaxHeadRoutines
+	// 保留原有第二阶段默认配置值；该值不再作为并发上限。
+	DefaultTraceRoutines = 100
 	defaultHeadRoutines  = 6
 	defaultHeadTestCount = 512
 	defaultHeadTimeout   = 1200 * time.Millisecond
@@ -80,9 +78,6 @@ func NormalizeTraceRoutines(value int) int {
 	if value <= 0 {
 		return defaultHeadRoutines
 	}
-	if value > MaxTraceRoutines {
-		return MaxTraceRoutines
-	}
 	return value
 }
 
@@ -115,7 +110,7 @@ func (e *Engine) TestTraceAvailability(ipSet utils.PingDelaySet) (traceSet utils
 	passed := make([]bool, len(candidates))
 	fallbackResults := make([]utils.CloudflareIPData, len(candidates))
 	fallbackPassed := make([]bool, len(candidates))
-	control := makeBoundedChan[struct{}](e.config.HeadRoutines, defaultHeadRoutines, MaxTraceRoutines)
+	control := make(chan struct{}, e.config.HeadRoutines)
 	var wg sync.WaitGroup
 	var processedCount atomic.Int32
 	var passedCount atomic.Int32
