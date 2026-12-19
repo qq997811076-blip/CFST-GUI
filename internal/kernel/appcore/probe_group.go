@@ -84,16 +84,9 @@ func (s *Service) runProbeGroup(ctx context.Context, request probeGroupRequest) 
 		},
 	}
 	engineCfg := cfg
-	reuseMCIS := cfg.TCPPort == 443 && len(request.MCISCandidates) > 0
-	if reuseMCIS {
-		unmeasured := make([]string, 0, len(source.Valid))
-		for _, ip := range source.Valid {
-			if _, ok := request.MCISCandidates[ip]; !ok {
-				unmeasured = append(unmeasured, ip)
-			}
-		}
-		engineCfg.IPText = strings.Join(unmeasured, ",")
-	}
+	// Stage 2 performs a real TCP probe for every resolved source IP; do not substitute
+	// MCIS pre-probe timings or remove MCIS candidates from the TCP input pool.
+	reuseMCIS := false
 	engine, err := probe.NewProbeEngine(engineCfg, probe.ProbeEngineOptions{
 		CaptureAddress: effectiveServiceCaptureAddress(cfg), ColoPaths: colodict.DefaultPaths(s.StorageLayout().Root),
 		OutputFile: currentServiceOutputFile(cfg), SourceColoFilter: request.SourceColoFilters, Hooks: baseHooks,
@@ -142,6 +135,9 @@ func (s *Service) runProbeGroup(ctx context.Context, request probeGroupRequest) 
 		Now: s.now,
 		RunTCP: func() (utils.PingDelaySet, error) {
 			return s.runTCPWithMCIS(engine, request.MCISCandidates, source.Valid, reuseMCIS)
+		},
+		RunStage2TCP: func() (utils.PingDelaySet, error) {
+			return s.runStage2TCP(engine)
 		},
 		RunTrace:    func(input utils.PingDelaySet) utils.PingDelaySet { return s.runTrace(engine, input) },
 		RunDownload: func(input utils.PingDelaySet) utils.DownloadSpeedSet { return s.runDownload(engine, input) },
@@ -337,6 +333,16 @@ func (s *Service) runTCPWithMCIS(engine *task.Engine, candidates map[string]prob
 	return engine.FilterPingResults(result), nil
 }
 
+func (s *Service) runStage2TCP(engine *task.Engine) (utils.PingDelaySet, error) {
+	s.mu.RLock()
+	run := s.options.ProbeHooks.RunTCP
+	s.mu.RUnlock()
+	if run != nil { return run(engine) }
+	ping, err := engine.NewStage2Ping()
+	if err != nil { return nil, err }
+	return engine.FilterPingResults(ping.Run()), nil
+}
+
 func (s *Service) runTrace(engine *task.Engine, input utils.PingDelaySet) utils.PingDelaySet {
 	s.mu.RLock()
 	run := s.options.ProbeHooks.RunTrace
@@ -360,7 +366,7 @@ func (s *Service) runDownload(engine *task.Engine, input utils.PingDelaySet) uti
 func (s *Service) configureStageProgress(engine *task.Engine, base task.Hooks, taskID string, info probecore.StageInfo, qualifiedTarget int) {
 	hooks := base
 	switch info.Stage {
-	case probecore.StageTCP:
+	case probecore.StageTCP, probecore.StageTCP2:
 		hooks.LatencyProgress = func(processed, passed, failed, _ int) {
 			s.emitProbeProgress(taskID, info.Stage, processed, passed, failed, info.Total, 0)
 		}

@@ -46,6 +46,7 @@ func defaultRoutinesForPlatform(goos string) int {
 }
 
 type Ping struct {
+	stage    string
 	engine   *Engine
 	wg       *sync.WaitGroup
 	ips      []*net.IPAddr
@@ -71,6 +72,7 @@ func (e *Engine) NewPing() (*Ping, error) {
 		return nil, err
 	}
 	return &Ping{
+		stage:   "stage1_tcp",
 		engine:  e,
 		wg:      &sync.WaitGroup{},
 		ips:     ips,
@@ -79,6 +81,19 @@ func (e *Engine) NewPing() (*Ping, error) {
 		bar:     utils.NewBar(len(ips), i18n.Text("可用:", "Available:"), ""),
 		total:   len(ips),
 	}, nil
+}
+
+// NewStage2Ping uses the existing TCP probe settings and filtering implementation.
+func (e *Engine) NewStage2Ping() (*Ping, error) {
+	ping, err := e.NewPing()
+	if err != nil { return nil, err }
+	ping.stage = "stage2_tcp"
+	return ping, nil
+}
+
+func (p *Ping) stageName() string {
+	if p.stage == "" { return "stage1_tcp" }
+	return p.stage
 }
 
 func (p *Ping) Run() utils.PingDelaySet {
@@ -90,8 +105,8 @@ func (p *Ping) Run() utils.PingDelaySet {
 	results := make(utils.PingDelaySet, len(p.ips))
 	passed := make([]bool, len(p.ips))
 	for index, ip := range p.ips {
-		p.probeEngine().checkPause("stage1_tcp", ip.String())
-		if p.probeEngine().isCanceled("stage1_tcp", ip.String()) {
+		p.probeEngine().checkPause(p.stageName(), ip.String())
+		if p.probeEngine().isCanceled(p.stageName(), ip.String()) {
 			break
 		}
 		p.wg.Add(1)
@@ -117,10 +132,10 @@ func (p *Ping) start(index int, ip *net.IPAddr, results utils.PingDelaySet, pass
 	engine := p.probeEngine()
 	// 信号量在 panic 路径也必须释放，否则后面所有 IP 都会卡在 p.control <- false 上。
 	defer func() { <-p.control }()
-	defer engine.recoverWorkerPanic("stage1_tcp", ip.String(), "tcp_worker_panic")
-	setWorkerLabels("stage1_tcp", ip.String())
-	engine.checkPause("stage1_tcp", ip.String())
-	if engine.isCanceled("stage1_tcp", ip.String()) {
+	defer engine.recoverWorkerPanic(p.stageName(), ip.String(), "tcp_worker_panic")
+	setWorkerLabels(p.stageName(), ip.String())
+	engine.checkPause(p.stageName(), ip.String())
+	if engine.isCanceled(p.stageName(), ip.String()) {
 		return
 	}
 	p.tcpingHandler(index, ip, results, passed)
@@ -157,7 +172,7 @@ func (p *Ping) tcpProbeOnce(ip *net.IPAddr, address string) (bool, time.Duration
 			return true, delay
 		}
 		if attempt < p.probeEngine().retryAttemptLimit() {
-			p.probeEngine().sleepBeforeRetry("stage1_tcp", ip.String(), attempt)
+			p.probeEngine().sleepBeforeRetry(p.stageName(), ip.String(), attempt)
 		}
 	}
 	return false, 0
@@ -168,15 +183,15 @@ func (p *Ping) checkConnection(ip *net.IPAddr) (sent, recv int, totalDelay time.
 	colo = "" // TCPing 不获取 colo
 	address := p.probeAddress(ip)
 	if p.probeEngine().config.SkipFirstLatencySample {
-		p.probeEngine().checkPause("stage1_tcp", ip.String())
-		if p.probeEngine().isCanceled("stage1_tcp", ip.String()) {
+		p.probeEngine().checkPause(p.stageName(), ip.String())
+		if p.probeEngine().isCanceled(p.stageName(), ip.String()) {
 			return
 		}
 		_, _ = p.tcpProbeOnce(ip, address)
 	}
 	engine := p.probeEngine()
-	engine.checkPause("stage1_tcp", ip.String())
-	if engine.isCanceled("stage1_tcp", ip.String()) {
+	engine.checkPause(p.stageName(), ip.String())
+	if engine.isCanceled(p.stageName(), ip.String()) {
 		return
 	}
 	// 采样并发发出：一次 TCP 建连只花 1×RTT（死 IP 只花 1×超时），串行 4 次会把一颗 IP
@@ -203,7 +218,7 @@ func (p *Ping) checkConnection(ip *net.IPAddr) (sent, recv int, totalDelay time.
 		wg.Add(1)
 		go func(index int) {
 			defer wg.Done()
-			defer engine.recoverWorkerPanic("stage1_tcp", ip.String(), "tcp_worker_panic")
+			defer engine.recoverWorkerPanic(p.stageName(), ip.String(), "tcp_worker_panic")
 			oks[index], delays[index] = p.tcpProbeOnce(ip, address)
 		}(i)
 	}
@@ -227,9 +242,9 @@ func (p *Ping) tcpingHandler(index int, ip *net.IPAddr, results utils.PingDelayS
 	}
 	engine := p.probeEngine()
 	// 任务被取消导致的快速返回不是链路异常，不计入冷却计数。
-	if !engine.isCanceled("stage1_tcp", ip.String()) && engine.context().Err() == nil {
+	if !engine.isCanceled(p.stageName(), ip.String()) && engine.context().Err() == nil {
 		// 吃满建连超时的失败是候选本身不通（CFST 的常态），只有毫秒级就返回的失败才算链路异常。
-		engine.noteStageProbeOutcome("stage1_tcp", ip.String(), classifyProbeOutcome(recv != 0, time.Since(probeStartedAt), engine.config.TCPConnectTimeout))
+		engine.noteStageProbeOutcome(p.stageName(), ip.String(), classifyProbeOutcome(recv != 0, time.Since(probeStartedAt), engine.config.TCPConnectTimeout))
 	}
 	processed := int(p.done.Add(1))
 	nowAble := int(p.passed.Load())
@@ -243,7 +258,7 @@ func (p *Ping) tcpingHandler(index int, ip *net.IPAddr, results utils.PingDelayS
 			"ip":      ip.String(),
 			"message": i18n.Text("TCP 测延迟未获得成功样本，淘汰该 IP。", "TCP latency test got no successful samples; IP eliminated."),
 			"reason":  "tcp_no_response",
-			"stage":   "stage1_tcp",
+			"stage":   p.stageName(),
 			"tcp": map[string]any{
 				"received": recv,
 				"sent":     sent,

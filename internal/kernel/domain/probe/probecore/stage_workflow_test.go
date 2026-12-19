@@ -423,3 +423,49 @@ func TestRunProbeStagesPreservesStage3ResultsWhenCanceled(t *testing.T) {
 		t.Fatalf("CurrentStage = %q, want %q", result.CurrentStage, StageDownload)
 	}
 }
+
+
+func TestRunProbeStagesSkipsStage1AndTraceWhenStage2TCPIsConfigured(t *testing.T) {
+	var stages []string
+	tcpResults := makeProbeSetForStageWorkflow(2)
+	var downloadInput utils.PingDelaySet
+	result, err := RunProbeStages(StageWorkflowRequest{
+		Config: StageWorkflowConfig{TCPPort: 443},
+		Source: SourceSummary{CandidateCount: 2, ValidCount: 2},
+	}, StageWorkflowAdapter{
+		BeforeStage: func(info StageInfo) error {
+			stages = append(stages, info.Stage)
+			return nil
+		},
+		RunTCP: func() (utils.PingDelaySet, error) {
+			t.Fatal("stage-1 TCP runner must not be called")
+			return nil, nil
+		},
+		RunStage2TCP: func() (utils.PingDelaySet, error) {
+			return tcpResults, nil
+		},
+		RunTrace: func(utils.PingDelaySet) utils.PingDelaySet {
+			t.Fatal("trace stage must be skipped")
+			return nil
+		},
+		RunDownload: func(input utils.PingDelaySet) utils.DownloadSpeedSet {
+			downloadInput = append(utils.PingDelaySet(nil), input...)
+			return utils.DownloadSpeedSet(input)
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunProbeStages() error = %v", err)
+	}
+	if !slices.Equal(stages, []string{StageTCP2, StageDownload}) {
+		t.Fatalf("stages = %v, want stage-2 TCP followed by stage-3 download", stages)
+	}
+	if !slices.Equal(result.CompletedStages, []string{StageTCP2, StageDownload}) {
+		t.Fatalf("completed stages = %v", result.CompletedStages)
+	}
+	if got, want := probeWorkflowIPs(downloadInput), probeWorkflowIPs(tcpResults); !slices.Equal(got, want) {
+		t.Fatalf("stage-3 input IPs = %v, want stage-2 TCP results %v", got, want)
+	}
+	if len(result.Results) != 2 {
+		t.Fatalf("final result count = %d, want 2", len(result.Results))
+	}
+}
