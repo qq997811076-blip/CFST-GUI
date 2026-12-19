@@ -91,51 +91,87 @@ func (e *Engine) traceProbeIP(ip *net.IPAddr) (probeResult traceProbeResult) {
 	defer httpclient.Close(client)
 
 	endpoints := e.traceEndpointsForIP(ip)
+	if len(endpoints) == 0 {
+		return traceProbeResult{reason: traceFailureRequest}
+	}
+	sampleTarget := e.config.PingTimes
+	if sampleTarget <= 0 {
+		sampleTarget = 1
+	}
+	requests := 0
 	var firstOK traceEndpointResult
 	var hasFirstOK bool
+	var selectedColo *traceEndpointResult
+	selectedEndpoint := endpoints[0]
 	var last traceEndpointResult
+
+	// 先按原有顺序各尝试一次 Trace 端点，保留原来的端点回退行为；
+	// 剩余 TCP 样本继续请求已选中的端点。每个请求都显式 close，
+	// 因此每次请求使用的都是 Trace 本身所需的真实 TCP 连接。
 	for _, endpoint := range endpoints {
+		if requests >= sampleTarget {
+			break
+		}
+		requests++
 		result := e.requestTraceEndpointWithTimeout(probeCtx, client, profile, ip, endpoint)
 		last = result
 		if result.reason == traceFailureInterrupted {
-			return traceProbeResult{
-				errorText: result.errorText,
-				reason:    result.reason,
-				url:       result.url,
-			}
+			return traceProbeResult{errorText: result.errorText, reason: result.reason, url: result.url}
 		}
 		if result.reason == traceFailureRateLimited {
 			if result.diagnostic != nil {
 				e.emitTraceDiagnostic(*result.diagnostic)
 			}
-			return traceProbeResult{
-				errorText:     result.errorText,
-				reason:        result.reason,
-				retryAfter:    result.retryAfter,
-				statusCode:    result.statusCode,
-				url:           result.url,
-				rejectPayload: result.rejectPayload,
-			}
+			return traceProbeResult{errorText: result.errorText, reason: result.reason, retryAfter: result.retryAfter, statusCode: result.statusCode, url: result.url, rejectPayload: result.rejectPayload}
 		}
 		if result.reason == traceFailureEdgeRestricted {
-			// 1034 是这个 IP 在边缘被限制，换端点还是同一个边缘，直接收口省掉剩余预算。
-			return traceProbeResult{
-				reason:     result.reason,
-				ignored:    result.ignored,
-				statusCode: result.statusCode,
-				url:        result.url,
-			}
+			return traceProbeResult{reason: result.reason, ignored: result.ignored, statusCode: result.statusCode, url: result.url}
 		}
 		if !result.ok {
 			continue
 		}
+		selectedEndpoint = endpoint
 		if result.colo != "" {
-			return e.traceResultForColo(ip, result.delay, result.colo, result.statusCode, result.url)
+			copyResult := result
+			selectedColo = &copyResult
+			break
 		}
 		if !hasFirstOK {
 			firstOK = result
 			hasFirstOK = true
 		}
+	}
+
+	// TCP 发包次数是唯一融合进第二阶段执行过程的 TCP 参数。
+	// 通过重复原有 Trace HTTP 请求来获得对应数量的真实 TCP 连接，
+	// 不另建 TCP 探测连接，也不改变 Trace 的地区码/状态码判定规则。
+	for requests < sampleTarget {
+		requests++
+		result := e.requestTraceEndpointWithTimeout(probeCtx, client, profile, ip, selectedEndpoint)
+		last = result
+		if result.reason == traceFailureInterrupted {
+			return traceProbeResult{errorText: result.errorText, reason: result.reason, url: result.url}
+		}
+		if result.reason == traceFailureRateLimited {
+			if result.diagnostic != nil {
+				e.emitTraceDiagnostic(*result.diagnostic)
+			}
+			return traceProbeResult{errorText: result.errorText, reason: result.reason, retryAfter: result.retryAfter, statusCode: result.statusCode, url: result.url, rejectPayload: result.rejectPayload}
+		}
+		if result.reason == traceFailureEdgeRestricted {
+			return traceProbeResult{reason: result.reason, ignored: result.ignored, statusCode: result.statusCode, url: result.url}
+		}
+		if result.ok && result.colo != "" && selectedColo == nil {
+			copyResult := result
+			selectedColo = &copyResult
+		}
+		if result.ok && !hasFirstOK {
+			firstOK = result
+			hasFirstOK = true
+		}
+	}
+	if selectedColo != nil {
+		return e.traceResultForColo(ip, selectedColo.delay, selectedColo.colo, selectedColo.statusCode, selectedColo.url)
 	}
 
 	if colo := e.lookupColoFromDictionary(ip); colo != "" {
