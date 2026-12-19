@@ -93,6 +93,7 @@ func RunProbeStages(req StageWorkflowRequest, adapter StageWorkflowAdapter) (Sta
 
 	var tcpData utils.PingDelaySet
 	var traceData utils.PingDelaySet
+	var err error
 	if adapter.RunStage2TCP != nil {
 		// Skip stage-1 TCP and stage-2 trace. Stage 2 runs the same TCP probe
 		// implementation against the original resolved IP source pool.
